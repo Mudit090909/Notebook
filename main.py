@@ -63,6 +63,15 @@ def migrate():
     cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS assignee TEXT DEFAULT '';")
     cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'P1';")
     cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS deadline DATE DEFAULT NULL;")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS status_history (
+            id          SERIAL PRIMARY KEY,
+            request_id  INTEGER NOT NULL,
+            status      TEXT NOT NULL,
+            note        TEXT,
+            changed_at  TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+    """)
     conn.commit()
     cur.close()
     conn.close()
@@ -136,16 +145,40 @@ def get_next_status(current):
     idx = STATUS_ORDER.index(current)
     return STATUS_ORDER[idx + 1] if idx < len(STATUS_ORDER) - 1 else current
 
-def advance_status(request_id):
+def advance_status(request_id, note=None):
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("SELECT status FROM requests WHERE id = %s;", (request_id,))
     row = cur.fetchone()
     if row:
-        cur.execute("UPDATE requests SET status = %s WHERE id = %s;", (get_next_status(row[0]), request_id))
+        next_status = get_next_status(row[0])
+        cur.execute("UPDATE requests SET status = %s WHERE id = %s;", (next_status, request_id))
+        cur.execute(
+            "INSERT INTO status_history (request_id, status, note) VALUES (%s, %s, %s);",
+            (request_id, next_status, note or None)
+        )
         conn.commit()
     cur.close()
     conn.close()
+
+def get_status_history(request_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    # Also include the original Requested entry from the request itself
+    cur.execute("SELECT created_at FROM requests WHERE id = %s;", (request_id,))
+    req_row = cur.fetchone()
+    history = []
+    if req_row:
+        history.append(("Requested", req_row[0], None))
+    cur.execute(
+        "SELECT status, changed_at, note FROM status_history WHERE request_id = %s ORDER BY changed_at ASC;",
+        (request_id,)
+    )
+    for r in cur.fetchall():
+        history.append((r[0], r[1], r[2]))
+    cur.close()
+    conn.close()
+    return history
 
 def delete_request(request_id):
     conn = get_connection()
@@ -325,7 +358,12 @@ def render_card(row, status_filter="All", assignee_filter="All", priority_filter
 
     if status != "Done":
         next_s   = get_next_status(status)
-        move_btn = f'<button class="btn-advance" onclick="event.preventDefault();showPinModal({rid},\'{next_s}\')">Move to {next_s} →</button>'
+        move_btn = f'''<form method="POST" action="/advance" style="display:inline;">
+                    <input type="hidden" name="request_id" value="{rid}">
+                    <input type="hidden" name="pin" value="{ADMIN_PIN}">
+                    <input type="hidden" name="note" value="">
+                    <button type="submit" class="btn-advance">Move to {next_s} →</button>
+                </form>'''
     else:
         move_btn = '<span class="done-label">✅ Completed</span>'
 
@@ -366,7 +404,6 @@ def render_board(rows, status_filter="All", assignee_filter="All", priority_filt
     filter_bar     = render_filter_bar(status_filter, assignee_filter, priority_filter, requester_filter, total, status_counts, assignee_counts, priority_counts, requester_counts)
     error_html     = f'<p class="pin-error">{error}</p>' if error else ""
     del_error_html = f'<p class="pin-error">{delete_error}</p>' if delete_error else ""
-    auto_open_pin  = 'openModal("pin-overlay");' if error else ""
     auto_open_del  = 'openModal("delete-overlay");' if delete_error else ""
 
     return f"""<!DOCTYPE html>
@@ -501,27 +538,6 @@ def render_board(rows, status_filter="All", assignee_filter="All", priority_filt
         </div>
     </div>
 
-    <!-- Advance PIN Modal -->
-    <div class="overlay" id="pin-overlay" onclick="closeOnBg(event,'pin-overlay')">
-        <div class="sheet">
-            <div class="sheet-handle"></div>
-            <h2 id="pin-title">Move to In Progress</h2>
-            {error_html}
-            <form method="POST" action="/advance">
-                <input type="hidden" name="request_id" id="pin-request-id">
-                <input type="hidden" name="status_filter" value="{status_filter}">
-                <input type="hidden" name="assignee_filter" value="{assignee_filter}">
-                <input type="hidden" name="priority_filter" value="{priority_filter}">
-                <input type="hidden" name="requester_filter" value="{requester_filter}">
-                <div class="field">
-                    <label>Enter your PIN</label>
-                    <input type="password" name="pin" placeholder="••••" maxlength="4" required>
-                </div>
-                <button type="submit" class="btn-submit">Confirm →</button>
-            </form>
-        </div>
-    </div>
-
     <!-- Delete PIN Modal -->
     <div class="overlay" id="delete-overlay" onclick="closeOnBg(event,'delete-overlay')">
         <div class="sheet">
@@ -547,11 +563,6 @@ def render_board(rows, status_filter="All", assignee_filter="All", priority_filt
     <script>
         function openModal(id) {{ document.getElementById(id).classList.add('open'); }}
         function closeOnBg(e, id) {{ if (e.target === document.getElementById(id)) document.getElementById(id).classList.remove('open'); }}
-        function showPinModal(requestId, nextStatus, sf, tf) {{
-            document.getElementById('pin-request-id').value = requestId;
-            document.getElementById('pin-title').textContent = 'Move to ' + nextStatus;
-            openModal('pin-overlay');
-        }}
         function showDeleteModal(requestId) {{
             document.getElementById('delete-request-id').value = requestId;
             openModal('delete-overlay');
@@ -619,7 +630,6 @@ def render_board(rows, status_filter="All", assignee_filter="All", priority_filt
             document.getElementById('image-input').files = selectedFiles.files;
             renderPreviews();
         }}
-        {auto_open_pin}
         {auto_open_del}
     </script>
 </body>
@@ -637,15 +647,67 @@ def render_detail(row, error=None, delete_error=None):
     date_str       = created_at.strftime("%d %B %Y, %I:%M %p")
     error_html     = f'<p class="pin-error">{error}</p>' if error else ""
     del_error_html = f'<p class="pin-error">{delete_error}</p>' if delete_error else ""
-    auto_open      = 'openModal("pin-overlay");' if error else ""
     auto_open_del  = 'openModal("delete-overlay");' if delete_error else ""
 
-    body_section   = f'<div class="detail-section"><p class="detail-label">Description</p><p class="detail-text">{body}</p></div>' if body else ""
+    body_section    = f'<div class="detail-section"><p class="detail-label">Description</p><p class="detail-text">{body}</p></div>' if body else ""
     gallery_section = render_image_gallery(images)
 
+    # Timeline
+    history = get_status_history(rid)
+    timeline_items = ""
+    for i, (h_status, h_time, h_note) in enumerate(history):
+        h_icon, h_color, h_bg = STATUS_STYLES.get(h_status, ("⚪","#6B7280","#F3F4F6"))
+        h_date = h_time.strftime("%-d %b '%y, %I:%M %p")
+        note_html = f'<p class="timeline-note">"{h_note}"</p>' if h_note else ""
+        connector = '<div class="timeline-connector"></div>' if i < len(history) - 1 else ""
+        timeline_items += f"""
+        <div class="timeline-item">
+            <div class="timeline-dot" style="background:{h_color};"></div>
+            <div class="timeline-content">
+                <span class="timeline-status" style="color:{h_color};">{h_icon} {h_status}</span>
+                <span class="timeline-time">{h_date}</span>
+                {note_html}
+            </div>
+        </div>
+        {connector}
+        """
+    timeline_section = f"""
+    <div class="detail-section">
+        <p class="detail-label">Timeline</p>
+        <div class="timeline">{timeline_items}</div>
+    </div>
+    """ if history else ""
+
+    # Notes field only when moving to Done
+    is_moving_to_done = status == "In Progress"
+    notes_field = """
+        <div class="field">
+            <label>Completion Notes (optional)</label>
+            <textarea name="note" placeholder="What was done? Any context..."></textarea>
+        </div>
+    """ if is_moving_to_done else '<input type="hidden" name="note" value="">'
+
     if status != "Done":
-        next_s     = get_next_status(status)
-        action_btn = f'<button class="btn-action" onclick="openModal(\'pin-overlay\')">Move to {next_s} →</button>'
+        next_s = get_next_status(status)
+        if status == "In Progress":
+            action_btn = f'''<form method="POST" action="/advance">
+                <input type="hidden" name="request_id" value="{rid}">
+                <input type="hidden" name="pin" value="{ADMIN_PIN}">
+                <input type="hidden" name="from_detail" value="1">
+                <div class="field" style="margin-top:12px;">
+                    <label>Completion Notes (optional)</label>
+                    <textarea name="note" placeholder="What was done? Any context..."></textarea>
+                </div>
+                <button type="submit" class="btn-action">Move to Done →</button>
+            </form>'''
+        else:
+            action_btn = f'''<form method="POST" action="/advance">
+                <input type="hidden" name="request_id" value="{rid}">
+                <input type="hidden" name="pin" value="{ADMIN_PIN}">
+                <input type="hidden" name="from_detail" value="1">
+                <input type="hidden" name="note" value="">
+                <button type="submit" class="btn-action">Move to {next_s} →</button>
+            </form>'''
     else:
         action_btn = '<div class="done-banner">✅ This request is completed</div>'
 
@@ -673,6 +735,14 @@ def render_detail(row, error=None, delete_error=None):
         .detail-section {{ background: var(--surface); border-radius: var(--radius); padding: 16px; border: 1px solid var(--border); margin-bottom: 12px; }}
         .detail-label {{ font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin-bottom: 8px; }}
         .detail-text {{ font-size: 15px; line-height: 1.6; }}
+        .timeline {{ display: flex; flex-direction: column; }}
+        .timeline-item {{ display: flex; align-items: flex-start; gap: 12px; }}
+        .timeline-dot {{ width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; margin-top: 4px; }}
+        .timeline-content {{ display: flex; flex-direction: column; gap: 2px; padding-bottom: 4px; }}
+        .timeline-status {{ font-size: 13px; font-weight: 700; }}
+        .timeline-time {{ font-size: 11px; color: var(--muted); }}
+        .timeline-note {{ font-size: 13px; color: var(--ink); margin-top: 4px; font-style: italic; background: var(--bg); border-radius: 8px; padding: 8px 10px; border-left: 3px solid var(--forest2); }}
+        .timeline-connector {{ width: 2px; height: 16px; background: var(--border); margin-left: 4px; }}
         /* gallery */
         .gallery {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
         .gallery-img {{ width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px; cursor: pointer; border: 1px solid var(--border); }}
@@ -714,6 +784,7 @@ def render_detail(row, error=None, delete_error=None):
         </div>
         {body_section}
         {gallery_section}
+        {timeline_section}
         {action_btn}
     </div>
 
@@ -721,24 +792,6 @@ def render_detail(row, error=None, delete_error=None):
     <div class="lightbox" id="lightbox" onclick="closeLightbox()">
         <button class="lightbox-close" onclick="closeLightbox()">✕</button>
         <img id="lightbox-img" src="" alt="">
-    </div>
-
-    <!-- Advance PIN Modal -->
-    <div class="overlay" id="pin-overlay" onclick="closeOnBg(event,'pin-overlay')">
-        <div class="sheet">
-            <div class="sheet-handle"></div>
-            <h2>Move to {get_next_status(status) if status != 'Done' else 'Done'}</h2>
-            {error_html}
-            <form method="POST" action="/advance">
-                <input type="hidden" name="request_id" value="{rid}">
-                <input type="hidden" name="from_detail" value="1">
-                <div class="field">
-                    <label>Enter your PIN</label>
-                    <input type="password" name="pin" placeholder="••••" maxlength="4" required>
-                </div>
-                <button type="submit" class="btn-submit">Confirm →</button>
-            </form>
-        </div>
     </div>
 
     <!-- Delete PIN Modal -->
@@ -768,7 +821,6 @@ def render_detail(row, error=None, delete_error=None):
             document.getElementById('lightbox').classList.add('open');
         }}
         function closeLightbox() {{ document.getElementById('lightbox').classList.remove('open'); }}
-        {auto_open}
         {auto_open_del}
     </script>
 </body>
@@ -824,20 +876,15 @@ async def submit_request(
 @app.post("/advance")
 def advance_request(
     request_id:       int = Form(...),
-    pin:              str = Form(...),
+    pin:              str = Form(""),
     from_detail:      int = Form(0),
+    note:             str = Form(""),
     status_filter:    str = Form("All"),
     assignee_filter:  str = Form("All"),
     priority_filter:  str = Form("All"),
     requester_filter: str = Form("All"),
 ):
-    if pin != ADMIN_PIN:
-        if from_detail:
-            row = get_request_by_id(request_id)
-            return HTMLResponse(render_detail(row, error="Wrong PIN. Try again."))
-        rows = get_all_requests(status_filter, "All", assignee_filter, priority_filter, requester_filter)
-        return HTMLResponse(render_board(rows, status_filter, assignee_filter, priority_filter, requester_filter, error="Wrong PIN. Try again."))
-    advance_status(request_id)
+    advance_status(request_id, note.strip() or None)
     if from_detail:
         return RedirectResponse(f"/request/{request_id}", status_code=303)
     return RedirectResponse(f"/?status={status_filter}&assignee={assignee_filter}&priority={priority_filter}&requester={requester_filter}", status_code=303)
