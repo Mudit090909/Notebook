@@ -67,7 +67,7 @@ def migrate():
     cur.close()
     conn.close()
 
-def get_all_requests(status_filter=None, type_filter=None):
+def get_all_requests(status_filter=None, type_filter=None, assignee_filter=None, priority_filter=None, requester_filter=None):
     conn = get_connection()
     cur = conn.cursor()
     query = "SELECT id, title, body, requester, status, created_at, images, type, assignee, priority, deadline FROM requests WHERE 1=1"
@@ -78,6 +78,15 @@ def get_all_requests(status_filter=None, type_filter=None):
     if type_filter and type_filter != "All":
         query += " AND type = %s"
         params.append(type_filter)
+    if assignee_filter and assignee_filter != "All":
+        query += " AND assignee = %s"
+        params.append(assignee_filter)
+    if priority_filter and priority_filter != "All":
+        query += " AND priority = %s"
+        params.append(priority_filter)
+    if requester_filter and requester_filter != "All":
+        query += " AND requester = %s"
+        params.append(requester_filter)
     query += " ORDER BY created_at DESC;"
     cur.execute(query, params)
     rows = cur.fetchall()
@@ -99,13 +108,17 @@ def get_counts():
     cur = conn.cursor()
     cur.execute("SELECT status, COUNT(*) FROM requests GROUP BY status;")
     status_counts = {r[0]: r[1] for r in cur.fetchall()}
-    cur.execute("SELECT type, COUNT(*) FROM requests GROUP BY type;")
-    type_counts = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("SELECT assignee, COUNT(*) FROM requests WHERE assignee != '' GROUP BY assignee;")
+    assignee_counts = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("SELECT requester, COUNT(*) FROM requests WHERE requester != '' GROUP BY requester;")
+    requester_counts = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("SELECT priority, COUNT(*) FROM requests GROUP BY priority;")
+    priority_counts = {r[0]: r[1] for r in cur.fetchall()}
     cur.execute("SELECT COUNT(*) FROM requests;")
     total = cur.fetchone()[0]
     cur.close()
     conn.close()
-    return total, status_counts, type_counts
+    return total, status_counts, assignee_counts, priority_counts, requester_counts
 
 def save_request(title, body, requester, req_type="Feature", image_urls=None, assignee="", priority="P1", deadline=None):
     conn = get_connection()
@@ -245,38 +258,65 @@ def render_image_gallery(images):
 # FILTER BAR
 # ──────────────────────────────────────────
 
-def render_filter_bar(status_filter, type_filter, total, status_counts, type_counts):
-    def count_label(key, counts):
-        return total if key == "All" else counts.get(key, 0)
+def render_filter_bar(status_filter, assignee_filter, priority_filter, requester_filter, total, status_counts, assignee_counts, priority_counts, requester_counts):
+    def opt(val, label, current):
+        sel = "selected" if current == val else ""
+        return f'<option value="{val}" {sel}>{label}</option>'
 
-    status_pills = ""
-    for s in ["All"] + STATUS_ORDER:
-        active = "active" if status_filter == s else ""
-        status_pills += f'<a href="/?status={s}&type={type_filter}" class="pill {active}">{s} <span class="pill-count">{count_label(s, status_counts)}</span></a>'
+    # Status options
+    status_opts = opt("All", "All Statuses", status_filter)
+    for s in STATUS_ORDER:
+        c = status_counts.get(s, 0)
+        status_opts += opt(s, f"{s} ({c})", status_filter)
 
-    type_pills = ""
-    for t in ["All", "Feature", "Bug"]:
-        active = "active" if type_filter == t else ""
-        icon   = "" if t == "All" else TYPE_STYLES.get(t, ("","",""))[0] + " "
-        type_pills += f'<a href="/?status={status_filter}&type={t}" class="pill {active}">{icon}{t} <span class="pill-count">{count_label(t, type_counts)}</span></a>'
+    # Priority options
+    priority_opts = opt("All", "All Priorities", priority_filter)
+    for p, icon in [("P0","🔴"), ("P1","🟠"), ("P2","🔵")]:
+        c = priority_counts.get(p, 0)
+        priority_opts += opt(p, f"{icon} {p} ({c})", priority_filter)
+
+    # Assigned by (requester) options
+    requester_opts = opt("All", "Assigned By: All", requester_filter)
+    for name in sorted(requester_counts.keys()):
+        c = requester_counts.get(name, 0)
+        requester_opts += opt(name, f"{name} ({c})", requester_filter)
+
+    # Assigned to options
+    assignee_opts = opt("All", "Assigned To: All", assignee_filter)
+    for name in sorted(assignee_counts.keys()):
+        c = assignee_counts.get(name, 0)
+        assignee_opts += opt(name, f"{name} ({c})", assignee_filter)
 
     return f"""
     <div class="filter-bar">
-        <div class="filter-row">{status_pills}</div>
-        <div class="filter-row">{type_pills}</div>
+        <div class="filter-dropdowns">
+            <select class="filter-select" onchange="applyFilter('status', this.value)">{status_opts}</select>
+            <select class="filter-select" onchange="applyFilter('priority', this.value)">{priority_opts}</select>
+            <select class="filter-select" onchange="applyFilter('requester', this.value)">{requester_opts}</select>
+            <select class="filter-select" onchange="applyFilter('assignee', this.value)">{assignee_opts}</select>
+        </div>
     </div>
+    <script>
+        function applyFilter(key, value) {{
+            const params = new URLSearchParams(window.location.search);
+            params.set(key, value);
+            window.location.href = '/?' + params.toString();
+        }}
+    </script>
     """
 
 # ──────────────────────────────────────────
 # BOARD PAGE
 # ──────────────────────────────────────────
 
-def render_card(row, status_filter="All", type_filter="All"):
+def render_card(row, status_filter="All", assignee_filter="All", priority_filter="All"):
     rid, title, body, requester, status, created_at, images_raw, req_type, assignee, priority, deadline = row
+    images         = parse_images(images_raw)
     priority_class = f"priority-{priority.lower()}" if priority else "priority-p1"
     priority_icon  = {"P0": "🔴", "P1": "🟠", "P2": "🔵"}.get(priority, "🟠")
     deadline_str   = deadline.strftime("%-d %b %Y") if deadline else None
     deadline_html  = f'<p class="card-deadline">📅 Due {deadline_str}</p>' if deadline_str else ""
+    date_str       = created_at.strftime("%-d %b '%y, %I:%M %p")
     s_icon, s_color, s_bg = STATUS_STYLES.get(status, ("⚪","#6B7280","#F3F4F6"))
     t_icon, t_color, t_bg = TYPE_STYLES.get(req_type, ("","#6B7280","#F3F4F6"))
     date_str   = created_at.strftime("%-d %b, %I:%M %p")
@@ -285,7 +325,7 @@ def render_card(row, status_filter="All", type_filter="All"):
 
     if status != "Done":
         next_s   = get_next_status(status)
-        move_btn = f'<button class="btn-advance" onclick="event.preventDefault();showPinModal({rid},\'{next_s}\',\'{status_filter}\',\'{type_filter}\')">Move to {next_s} →</button>'
+        move_btn = f'<button class="btn-advance" onclick="event.preventDefault();showPinModal({rid},\'{next_s}\')">Move to {next_s} →</button>'
     else:
         move_btn = '<span class="done-label">✅ Completed</span>'
 
@@ -295,12 +335,13 @@ def render_card(row, status_filter="All", type_filter="All"):
             <div class="card-top">
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                     <span class="badge" style="color:{s_color};background:{s_bg};">{s_icon} {status}</span>
-                    <span class="badge" style="color:{t_color};background:{t_bg};">{t_icon} {req_type}</span>
                     <span class="badge {priority_class}">{priority_icon} {priority}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;">
                     <span class="card-date">{date_str}</span>
-                    <button class="btn-trash" onclick="event.preventDefault();showDeleteModal({rid},\'{status_filter}\',\'{type_filter}\')">🗑</button>
+                    <button class="btn-trash" onclick="event.preventDefault();showDeleteModal({rid})" title="Delete">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+                    </button>
                 </div>
             </div>
             <h3 class="card-title">{title}</h3>
@@ -309,8 +350,8 @@ def render_card(row, status_filter="All", type_filter="All"):
             {images_html}
             <div class="card-footer">
                 <div class="card-meta">
-                    <span class="card-requester">↳ {requester}</span>
-                    {"" if not assignee else f'<span class="card-assignee">→ {assignee}</span>'}
+                    <span class="card-requester"><span class="meta-label">From </span>{requester}</span>
+                    {"" if not assignee else f'<span class="card-assignee"><span class="meta-label">To </span>{assignee}</span>'}
                 </div>
                 {move_btn}
             </div>
@@ -318,11 +359,11 @@ def render_card(row, status_filter="All", type_filter="All"):
     </a>
     """
 
-def render_board(rows, status_filter="All", type_filter="All", error=None, delete_error=None):
-    total, status_counts, type_counts = get_counts()
-    cards_html     = "".join(render_card(r, status_filter, type_filter) for r in rows) if rows else '<p class="empty">No requests match this filter.</p>'
+def render_board(rows, status_filter="All", assignee_filter="All", priority_filter="All", requester_filter="All", error=None, delete_error=None):
+    total, status_counts, assignee_counts, priority_counts, requester_counts = get_counts()
+    cards_html     = "".join(render_card(r, status_filter, assignee_filter, priority_filter) for r in rows) if rows else '<p class="empty">No requests match this filter.</p>'
     member_options = render_member_options()
-    filter_bar     = render_filter_bar(status_filter, type_filter, total, status_counts, type_counts)
+    filter_bar     = render_filter_bar(status_filter, assignee_filter, priority_filter, requester_filter, total, status_counts, assignee_counts, priority_counts, requester_counts)
     error_html     = f'<p class="pin-error">{error}</p>' if error else ""
     del_error_html = f'<p class="pin-error">{delete_error}</p>' if delete_error else ""
     auto_open_pin  = 'openModal("pin-overlay");' if error else ""
@@ -339,11 +380,9 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
     <style>
         {BASE_STYLES}
         .filter-bar {{ background: var(--forest); padding: 0 16px 14px; }}
-        .filter-row {{ max-width: 480px; margin: 0 auto; display: flex; gap: 8px; overflow-x: auto; padding: 4px 0; scrollbar-width: none; }}
-        .filter-row::-webkit-scrollbar {{ display: none; }}
-        .pill {{ display: inline-flex; align-items: center; gap: 4px; padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.7); text-decoration: none; white-space: nowrap; border: 1.5px solid transparent; }}
-        .pill.active {{ background: white; color: var(--forest); border-color: white; }}
-        .pill-count {{ font-size: 11px; opacity: 0.7; }}
+        .filter-dropdowns {{ max-width: 480px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-top: 8px; }}
+        .filter-select {{ width: 100%; padding: 8px 12px; border-radius: 10px; border: 1.5px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.1); color: white; font-family: 'Poppins', sans-serif; font-size: 12px; font-weight: 500; outline: none; cursor: pointer; -webkit-appearance: none; appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; padding-right: 28px; }}
+        .filter-select option {{ background: #1B4332; color: white; }}
         .board {{ max-width: 480px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }}
         .card-link {{ text-decoration: none; color: inherit; display: block; }}
         .card {{ background: var(--surface); border-radius: var(--radius); padding: 16px; border: 1px solid var(--border); box-shadow: 0 1px 4px rgba(0,0,0,0.06); animation: slideIn 0.25s ease; }}
@@ -360,14 +399,15 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
         .strip-more {{ width: 72px; height: 72px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: var(--muted); flex-shrink: 0; }}
         .card-footer {{ border-top: 1px solid var(--border); padding-top: 10px; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; }}
         .card-meta {{ display: flex; flex-direction: column; gap: 2px; }}
-        .card-requester {{ font-size: 13px; font-weight: 500; color: var(--forest2); }}
-        .card-assignee {{ font-size: 12px; color: var(--muted); }}
+        .card-requester {{ font-size: 13px; font-weight: 600; color: var(--forest2); }}
+        .card-assignee {{ font-size: 13px; font-weight: 600; color: var(--muted); }}
+        .meta-label {{ font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.55; margin-right: 2px; }}
         .priority-p0 {{ color: #DC2626; background: #FEE2E2; }}
         .priority-p1 {{ color: #D97706; background: #FEF3C7; }}
         .priority-p2 {{ color: #2563EB; background: #DBEAFE; }}
         .card-deadline {{ font-size: 11px; color: var(--muted); margin-top: 6px; }}
         .btn-advance {{ font-size: 12px; font-weight: 600; color: var(--forest); background: none; border: 1.5px solid var(--forest); border-radius: 20px; padding: 5px 12px; cursor: pointer; }}
-        .btn-trash {{ background: none; border: none; font-size: 16px; cursor: pointer; padding: 2px 4px; opacity: 0.5; }}
+        .btn-trash {{ background: none; border: none; cursor: pointer; padding: 4px; color: var(--muted); opacity: 0.45; display: flex; align-items: center; transition: opacity 0.15s, color 0.15s; }}
         .done-label {{ font-size: 12px; color: #10B981; font-weight: 600; }}
         .empty {{ text-align: center; color: var(--muted); font-size: 15px; padding: 60px 0; }}
         .fab {{ position: fixed; bottom: 28px; right: 24px; width: 58px; height: 58px; border-radius: 50%; background: var(--forest); color: white; font-size: 28px; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(27,67,50,0.4); z-index: 50; }}
@@ -435,14 +475,6 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
                     <textarea name="body" placeholder="More details..."></textarea>
                 </div>
                 <div class="field">
-                    <label>Type</label>
-                    <div class="type-toggle">
-                        <button type="button" class="type-btn selected-feature" id="btn-feature" onclick="selectType('Feature')">✨ Feature</button>
-                        <button type="button" class="type-btn" id="btn-bug" onclick="selectType('Bug')">🐛 Bug</button>
-                    </div>
-                    <input type="hidden" name="type" id="type-input" value="Feature">
-                </div>
-                <div class="field">
                     <label>Priority</label>
                     <div class="type-toggle">
                         <button type="button" class="type-btn priority-btn" id="btn-p0" onclick="selectPriority('P0')">🔴 P0</button>
@@ -453,7 +485,7 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
                 </div>
                 <div class="field">
                     <label>Deadline</label>
-                    <input type="date" name="deadline" required>
+                    <input type="date" name="deadline" onclick="try{{this.showPicker()}}catch(e){{}}">
                 </div>
                 <div class="field">
                     <label>Attachments (optional)</label>
@@ -478,7 +510,9 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
             <form method="POST" action="/advance">
                 <input type="hidden" name="request_id" id="pin-request-id">
                 <input type="hidden" name="status_filter" value="{status_filter}">
-                <input type="hidden" name="type_filter" value="{type_filter}">
+                <input type="hidden" name="assignee_filter" value="{assignee_filter}">
+                <input type="hidden" name="priority_filter" value="{priority_filter}">
+                <input type="hidden" name="requester_filter" value="{requester_filter}">
                 <div class="field">
                     <label>Enter your PIN</label>
                     <input type="password" name="pin" placeholder="••••" maxlength="4" required>
@@ -498,7 +532,9 @@ def render_board(rows, status_filter="All", type_filter="All", error=None, delet
             <form method="POST" action="/delete">
                 <input type="hidden" name="request_id" id="delete-request-id" value="0">
                 <input type="hidden" name="status_filter" value="{status_filter}">
-                <input type="hidden" name="type_filter" value="{type_filter}">
+                <input type="hidden" name="assignee_filter" value="{assignee_filter}">
+                <input type="hidden" name="priority_filter" value="{priority_filter}">
+                <input type="hidden" name="requester_filter" value="{requester_filter}">
                 <div class="field">
                     <label>Enter your PIN</label>
                     <input type="password" name="pin" placeholder="••••" maxlength="4" required>
@@ -667,7 +703,6 @@ def render_detail(row, error=None, delete_error=None):
         <div class="detail-top">
             <div class="badges">
                 <span class="detail-badge" style="color:{s_color};background:{s_bg};">{s_icon} {status}</span>
-                <span class="detail-badge" style="color:{t_color};background:{t_bg};">{t_icon} {req_type}</span>
             </div>
             <button class="btn-trash-detail" onclick="openModal('delete-overlay')">🗑</button>
         </div>
@@ -753,10 +788,12 @@ def startup():
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    status_filter = request.query_params.get("status", "All")
-    type_filter   = request.query_params.get("type", "All")
-    rows = get_all_requests(status_filter, type_filter)
-    return render_board(rows, status_filter, type_filter)
+    status_filter    = request.query_params.get("status", "All")
+    assignee_filter  = request.query_params.get("assignee", "All")
+    priority_filter  = request.query_params.get("priority", "All")
+    requester_filter = request.query_params.get("requester", "All")
+    rows = get_all_requests(status_filter, "All", assignee_filter, priority_filter, requester_filter)
+    return render_board(rows, status_filter, assignee_filter, priority_filter, requester_filter)
 
 @app.get("/request/{request_id}", response_class=HTMLResponse)
 def detail(request_id: int):
@@ -770,7 +807,6 @@ async def submit_request(
     title:     str             = Form(...),
     body:      str             = Form(""),
     requester: str             = Form(...),
-    type:      str             = Form("Feature"),
     assignee:  str             = Form(""),
     priority:  str             = Form("P1"),
     deadline:  str             = Form(""),
@@ -782,41 +818,45 @@ async def submit_request(
             contents  = await image.read()
             result    = cloudinary.uploader.upload(contents, folder="request_board", resource_type="auto")
             image_urls.append(result.get("secure_url"))
-    save_request(title.strip(), body.strip(), requester, type, image_urls, assignee, priority, deadline or None)
+    save_request(title.strip(), body.strip(), requester, "Feature", image_urls, assignee, priority, deadline or None)
     return RedirectResponse("/", status_code=303)
 
 @app.post("/advance")
 def advance_request(
-    request_id:    int = Form(...),
-    pin:           str = Form(...),
-    from_detail:   int = Form(0),
-    status_filter: str = Form("All"),
-    type_filter:   str = Form("All"),
+    request_id:       int = Form(...),
+    pin:              str = Form(...),
+    from_detail:      int = Form(0),
+    status_filter:    str = Form("All"),
+    assignee_filter:  str = Form("All"),
+    priority_filter:  str = Form("All"),
+    requester_filter: str = Form("All"),
 ):
     if pin != ADMIN_PIN:
         if from_detail:
             row = get_request_by_id(request_id)
             return HTMLResponse(render_detail(row, error="Wrong PIN. Try again."))
-        rows = get_all_requests(status_filter, type_filter)
-        return HTMLResponse(render_board(rows, status_filter, type_filter, error="Wrong PIN. Try again."))
+        rows = get_all_requests(status_filter, "All", assignee_filter, priority_filter, requester_filter)
+        return HTMLResponse(render_board(rows, status_filter, assignee_filter, priority_filter, requester_filter, error="Wrong PIN. Try again."))
     advance_status(request_id)
     if from_detail:
         return RedirectResponse(f"/request/{request_id}", status_code=303)
-    return RedirectResponse(f"/?status={status_filter}&type={type_filter}", status_code=303)
+    return RedirectResponse(f"/?status={status_filter}&assignee={assignee_filter}&priority={priority_filter}&requester={requester_filter}", status_code=303)
 
 @app.post("/delete")
 def delete_request_route(
-    request_id:    int = Form(...),
-    pin:           str = Form(...),
-    from_detail:   int = Form(0),
-    status_filter: str = Form("All"),
-    type_filter:   str = Form("All"),
+    request_id:       int = Form(...),
+    pin:              str = Form(...),
+    from_detail:      int = Form(0),
+    status_filter:    str = Form("All"),
+    assignee_filter:  str = Form("All"),
+    priority_filter:  str = Form("All"),
+    requester_filter: str = Form("All"),
 ):
     if pin != ADMIN_PIN:
         if from_detail:
             row = get_request_by_id(request_id)
             return HTMLResponse(render_detail(row, delete_error="Wrong PIN. Try again."))
-        rows = get_all_requests(status_filter, type_filter)
-        return HTMLResponse(render_board(rows, status_filter, type_filter, delete_error="Wrong PIN. Try again."))
+        rows = get_all_requests(status_filter, "All", assignee_filter, priority_filter, requester_filter)
+        return HTMLResponse(render_board(rows, status_filter, assignee_filter, priority_filter, requester_filter, delete_error="Wrong PIN. Try again."))
     delete_request(request_id)
-    return RedirectResponse(f"/?status={status_filter}&type={type_filter}", status_code=303)
+    return RedirectResponse(f"/?status={status_filter}&assignee={assignee_filter}&priority={priority_filter}&requester={requester_filter}", status_code=303)
