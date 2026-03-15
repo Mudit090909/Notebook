@@ -1,9 +1,11 @@
-from fastapi import FastAPI, Form, UploadFile, File
+from fastapi import FastAPI, Form, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from typing import List
 import psycopg2
 import cloudinary
 import cloudinary.uploader
 from datetime import datetime
+import json
 
 app = FastAPI()
 
@@ -43,6 +45,7 @@ TEAM_MEMBERS = [
 ]
 
 STATUS_ORDER = ["Requested", "In Progress", "Done"]
+TYPES        = ["Feature", "Bug"]
 
 # ──────────────────────────────────────────
 # DATABASE HELPERS
@@ -55,17 +58,28 @@ def migrate():
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS image_url TEXT;")
+    cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'Feature';")
+    cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS images TEXT DEFAULT '[]';")
+    cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS assignee TEXT DEFAULT '';")
+    cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'P1';")
+    cur.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS deadline DATE DEFAULT NULL;")
     conn.commit()
     cur.close()
     conn.close()
 
-def get_all_requests():
+def get_all_requests(status_filter=None, type_filter=None):
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("""
-        SELECT id, title, body, requester, status, created_at, image_url
-        FROM requests ORDER BY created_at DESC;
-    """)
+    query = "SELECT id, title, body, requester, status, created_at, images, type, assignee, priority, deadline FROM requests WHERE 1=1"
+    params = []
+    if status_filter and status_filter != "All":
+        query += " AND status = %s"
+        params.append(status_filter)
+    if type_filter and type_filter != "All":
+        query += " AND type = %s"
+        params.append(type_filter)
+    query += " ORDER BY created_at DESC;"
+    cur.execute(query, params)
     rows = cur.fetchall()
     cur.close()
     conn.close()
@@ -74,21 +88,32 @@ def get_all_requests():
 def get_request_by_id(request_id):
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("""
-        SELECT id, title, body, requester, status, created_at, image_url
-        FROM requests WHERE id = %s;
-    """, (request_id,))
+    cur.execute("SELECT id, title, body, requester, status, created_at, images, type, assignee, priority, deadline FROM requests WHERE id = %s;", (request_id,))
     row = cur.fetchone()
     cur.close()
     conn.close()
     return row
 
-def save_request(title, body, requester, image_url=None):
+def get_counts():
     conn = get_connection()
     cur = conn.cursor()
+    cur.execute("SELECT status, COUNT(*) FROM requests GROUP BY status;")
+    status_counts = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("SELECT type, COUNT(*) FROM requests GROUP BY type;")
+    type_counts = {r[0]: r[1] for r in cur.fetchall()}
+    cur.execute("SELECT COUNT(*) FROM requests;")
+    total = cur.fetchone()[0]
+    cur.close()
+    conn.close()
+    return total, status_counts, type_counts
+
+def save_request(title, body, requester, req_type="Feature", image_urls=None, assignee="", priority="P1", deadline=None):
+    conn = get_connection()
+    cur = conn.cursor()
+    images_json = json.dumps(image_urls or [])
     cur.execute(
-        "INSERT INTO requests (title, body, requester, status, image_url) VALUES (%s, %s, %s, 'Requested', %s);",
-        (title, body, requester, image_url)
+        "INSERT INTO requests (title, body, requester, status, type, images, assignee, priority, deadline) VALUES (%s, %s, %s, 'Requested', %s, %s, %s, %s, %s);",
+        (title, body, requester, req_type, images_json, assignee, priority, deadline or None)
     )
     conn.commit()
     cur.close()
@@ -109,27 +134,28 @@ def advance_status(request_id):
     cur.close()
     conn.close()
 
+def delete_request(request_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM requests WHERE id = %s;", (request_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+def parse_images(images_raw):
+    """Safely parse images JSON, fallback to empty list."""
+    if not images_raw:
+        return []
+    try:
+        return json.loads(images_raw)
+    except Exception:
+        return []
+
 # ──────────────────────────────────────────
-# SHARED STYLES
+# SHARED
 # ──────────────────────────────────────────
 
-BASE_STYLES = """
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    :root {
-        --bg: #F2EFE9; --surface: #FFFFFF; --forest: #1B4332;
-        --forest2: #2D6A4F; --ink: #1A1A1A; --muted: #6B7280;
-        --border: #E5E0D8; --radius: 16px;
-    }
-    body { background: var(--bg); font-family: 'DM Sans', sans-serif; color: var(--ink); min-height: 100vh; padding-bottom: 60px; }
-    header { background: var(--forest); padding: 20px 20px 24px; position: sticky; top: 0; z-index: 10; }
-    .header-inner { max-width: 480px; margin: 0 auto; display: flex; align-items: center; gap: 14px; }
-    .back-btn { color: rgba(255,255,255,0.7); font-size: 22px; text-decoration: none; line-height: 1; }
-    .back-btn:hover { color: white; }
-    header h1 { font-family: 'Syne', sans-serif; font-size: 22px; font-weight: 800; color: #FFF; }
-    header p { font-size: 13px; color: rgba(255,255,255,0.55); margin-top: 2px; }
-"""
-
-FONT_LINK = '<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">'
+FONT_LINK = '<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">'
 
 STATUS_STYLES = {
     "Requested":   ("🟡", "#F59E0B", "#FEF3C7"),
@@ -137,49 +163,170 @@ STATUS_STYLES = {
     "Done":        ("🟢", "#10B981", "#D1FAE5"),
 }
 
+TYPE_STYLES = {
+    "Feature": ("✨", "#7C3AED", "#EDE9FE"),
+    "Bug":     ("🐛", "#DC2626", "#FEE2E2"),
+}
+
+BASE_STYLES = """
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+        --bg: #F2EFE9; --surface: #FFFFFF; --forest: #1B4332;
+        --forest2: #2D6A4F; --ink: #1A1A1A; --muted: #6B7280;
+        --border: #E5E0D8; --radius: 16px; --red: #DC2626;
+    }
+    body { background: var(--bg); font-family: 'Poppins', sans-serif; color: var(--ink); min-height: 100vh; padding-bottom: 100px; }
+    header { background: var(--forest); padding: 20px 20px 16px; position: sticky; top: 0; z-index: 10; }
+    .header-inner { max-width: 480px; margin: 0 auto; display: flex; align-items: center; gap: 14px; }
+    .back-btn { color: rgba(255,255,255,0.7); font-size: 22px; text-decoration: none; line-height: 1; }
+    header h1 { font-family: 'Poppins', sans-serif; font-size: 22px; font-weight: 800; color: #FFF; }
+    header p { font-size: 13px; color: rgba(255,255,255,0.55); margin-top: 2px; }
+    .overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 100; align-items: flex-end; justify-content: center; }
+    .overlay.open { display: flex; }
+    .sheet { background: var(--surface); width: 100%; max-width: 480px; border-radius: 24px 24px 0 0; padding: 24px 20px 40px; animation: sheetUp 0.3s cubic-bezier(0.34,1.56,0.64,1); max-height: 85vh; overflow-y: auto; box-sizing: border-box; }
+    @keyframes sheetUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
+    .sheet-handle { width: 40px; height: 4px; background: var(--border); border-radius: 2px; margin: 0 auto 20px; }
+    .sheet h2 { font-family: 'Poppins', sans-serif; font-size: 20px; font-weight: 800; margin-bottom: 8px; }
+    .sheet p { font-size: 14px; color: var(--muted); margin-bottom: 20px; }
+    .field { margin-bottom: 16px; }
+    label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; }
+    select, input[type="text"], input[type="password"], textarea { width: 100%; padding: 13px 14px; border: 1.5px solid var(--border); border-radius: 12px; font-family: 'Poppins', sans-serif; font-size: 15px; color: var(--ink); background: var(--bg); outline: none; transition: border-color 0.2s; -webkit-appearance: none; box-sizing: border-box; }
+    select:focus, input:focus, textarea:focus { border-color: var(--forest2); }
+    textarea { resize: none; height: 90px; }
+    .btn-submit { width: 100%; padding: 16px; background: var(--forest); color: white; font-family: 'Poppins', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; margin-top: 4px; }
+    .btn-delete-confirm { width: 100%; padding: 16px; background: var(--red); color: white; font-family: 'Poppins', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; margin-top: 4px; }
+    .pin-error { color: #EF4444; font-size: 13px; margin-bottom: 12px; font-weight: 500; }
+"""
+
+def render_member_options():
+    return "\n".join(f'<option value="{m}">{m}</option>' for m in TEAM_MEMBERS)
+
+# ──────────────────────────────────────────
+# IMAGE GRID HELPERS
+# ──────────────────────────────────────────
+
+def is_image_url(url):
+    return any(url.lower().split("?")[0].endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"])
+
+def render_image_strip(images, max_preview=2):
+    if not images:
+        return ""
+    preview = images[:max_preview]
+    remaining = len(images) - max_preview
+    imgs = ""
+    for url in preview:
+        if is_image_url(url):
+            imgs += f'<img class="strip-img" src="{url}" alt="attachment">'
+        else:
+            ext = url.split(".")[-1].split("?")[0].upper()[:4]
+            imgs += f'<div class="strip-file">{ext}</div>'
+    badge = f'<div class="strip-more">+{remaining}</div>' if remaining > 0 else ""
+    return f'<div class="image-strip">{imgs}{badge}</div>'
+
+def render_image_gallery(images):
+    if not images:
+        return ""
+    items = ""
+    for url in images:
+        if is_image_url(url):
+            items += f'<img class="gallery-img" src="{url}" alt="attachment" onclick="openLightbox(\'{url}\')">'
+        else:
+            fname = url.split("/")[-1].split("?")[0]
+            ext   = fname.split(".")[-1].upper()[:4]
+            items += f'<a class="gallery-file" href="{url}" target="_blank" rel="noopener"><span class="gallery-file-ext">{ext}</span><span class="gallery-file-name">{fname}</span></a>'
+    return f"""
+    <div class="detail-section">
+        <p class="detail-label">Attachments ({len(images)})</p>
+        <div class="gallery">{items}</div>
+    </div>
+    """
+
+# ──────────────────────────────────────────
+# FILTER BAR
+# ──────────────────────────────────────────
+
+def render_filter_bar(status_filter, type_filter, total, status_counts, type_counts):
+    def count_label(key, counts):
+        return total if key == "All" else counts.get(key, 0)
+
+    status_pills = ""
+    for s in ["All"] + STATUS_ORDER:
+        active = "active" if status_filter == s else ""
+        status_pills += f'<a href="/?status={s}&type={type_filter}" class="pill {active}">{s} <span class="pill-count">{count_label(s, status_counts)}</span></a>'
+
+    type_pills = ""
+    for t in ["All", "Feature", "Bug"]:
+        active = "active" if type_filter == t else ""
+        icon   = "" if t == "All" else TYPE_STYLES.get(t, ("","",""))[0] + " "
+        type_pills += f'<a href="/?status={status_filter}&type={t}" class="pill {active}">{icon}{t} <span class="pill-count">{count_label(t, type_counts)}</span></a>'
+
+    return f"""
+    <div class="filter-bar">
+        <div class="filter-row">{status_pills}</div>
+        <div class="filter-row">{type_pills}</div>
+    </div>
+    """
+
 # ──────────────────────────────────────────
 # BOARD PAGE
 # ──────────────────────────────────────────
 
-def render_card(row):
-    rid, title, body, requester, status, created_at, image_url = row
-    icon, color, bg = STATUS_STYLES.get(status, ("⚪", "#6B7280", "#F3F4F6"))
-    date_str = created_at.strftime("%-d %b, %I:%M %p")
-    body_html = f'<p class="card-body">{body}</p>' if body else ""
-    image_html = f'<img class="card-image" src="{image_url}" alt="attachment">' if image_url else ""
+def render_card(row, status_filter="All", type_filter="All"):
+    rid, title, body, requester, status, created_at, images_raw, req_type, assignee, priority, deadline = row
+    priority_class = f"priority-{priority.lower()}" if priority else "priority-p1"
+    priority_icon  = {"P0": "🔴", "P1": "🟠", "P2": "🔵"}.get(priority, "🟠")
+    deadline_str   = deadline.strftime("%-d %b %Y") if deadline else None
+    deadline_html  = f'<p class="card-deadline">📅 Due {deadline_str}</p>' if deadline_str else ""
+    s_icon, s_color, s_bg = STATUS_STYLES.get(status, ("⚪","#6B7280","#F3F4F6"))
+    t_icon, t_color, t_bg = TYPE_STYLES.get(req_type, ("","#6B7280","#F3F4F6"))
+    date_str   = created_at.strftime("%-d %b, %I:%M %p")
+    body_html  = f'<p class="card-body">{body}</p>' if body else ""
+    images_html = render_image_strip(images)
 
     if status != "Done":
-        next_s = get_next_status(status)
-        btn_html = f'<button class="btn-advance" onclick="event.preventDefault();showPinModal({rid},\'{next_s}\')">Move to {next_s} →</button>'
+        next_s   = get_next_status(status)
+        move_btn = f'<button class="btn-advance" onclick="event.preventDefault();showPinModal({rid},\'{next_s}\',\'{status_filter}\',\'{type_filter}\')">Move to {next_s} →</button>'
     else:
-        btn_html = '<span class="done-label">✅ Completed</span>'
+        move_btn = '<span class="done-label">✅ Completed</span>'
 
     return f"""
     <a href="/request/{rid}" class="card-link">
         <div class="card">
             <div class="card-top">
-                <span class="badge" style="color:{color};background:{bg};">{icon} {status}</span>
-                <span class="card-date">{date_str}</span>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <span class="badge" style="color:{s_color};background:{s_bg};">{s_icon} {status}</span>
+                    <span class="badge" style="color:{t_color};background:{t_bg};">{t_icon} {req_type}</span>
+                    <span class="badge {priority_class}">{priority_icon} {priority}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="card-date">{date_str}</span>
+                    <button class="btn-trash" onclick="event.preventDefault();showDeleteModal({rid},\'{status_filter}\',\'{type_filter}\')">🗑</button>
+                </div>
             </div>
             <h3 class="card-title">{title}</h3>
+            {deadline_html}
             {body_html}
-            {image_html}
+            {images_html}
             <div class="card-footer">
-                <span class="card-requester">↳ {requester}</span>
-                {btn_html}
+                <div class="card-meta">
+                    <span class="card-requester">↳ {requester}</span>
+                    {"" if not assignee else f'<span class="card-assignee">→ {assignee}</span>'}
+                </div>
+                {move_btn}
             </div>
         </div>
     </a>
     """
 
-def render_member_options():
-    return "\n".join(f'<option value="{m}">{m}</option>' for m in TEAM_MEMBERS)
-
-def render_board(rows, error=None):
-    cards_html = "".join(render_card(r) for r in rows) if rows else '<p class="empty">No requests yet. Be the first to add one 👆</p>'
+def render_board(rows, status_filter="All", type_filter="All", error=None, delete_error=None):
+    total, status_counts, type_counts = get_counts()
+    cards_html     = "".join(render_card(r, status_filter, type_filter) for r in rows) if rows else '<p class="empty">No requests match this filter.</p>'
     member_options = render_member_options()
-    error_html = f'<p class="pin-error">{error}</p>' if error else ""
-    auto_open_pin = 'openModal("pin-overlay");' if error else ""
+    filter_bar     = render_filter_bar(status_filter, type_filter, total, status_counts, type_counts)
+    error_html     = f'<p class="pin-error">{error}</p>' if error else ""
+    del_error_html = f'<p class="pin-error">{delete_error}</p>' if delete_error else ""
+    auto_open_pin  = 'openModal("pin-overlay");' if error else ""
+    auto_open_del  = 'openModal("delete-overlay");' if delete_error else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -191,50 +338,71 @@ def render_board(rows, error=None):
     {FONT_LINK}
     <style>
         {BASE_STYLES}
-        .board {{ max-width: 480px; margin: 0 auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 12px; }}
+        .filter-bar {{ background: var(--forest); padding: 0 16px 14px; }}
+        .filter-row {{ max-width: 480px; margin: 0 auto; display: flex; gap: 8px; overflow-x: auto; padding: 4px 0; scrollbar-width: none; }}
+        .filter-row::-webkit-scrollbar {{ display: none; }}
+        .pill {{ display: inline-flex; align-items: center; gap: 4px; padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.7); text-decoration: none; white-space: nowrap; border: 1.5px solid transparent; }}
+        .pill.active {{ background: white; color: var(--forest); border-color: white; }}
+        .pill-count {{ font-size: 11px; opacity: 0.7; }}
+        .board {{ max-width: 480px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }}
         .card-link {{ text-decoration: none; color: inherit; display: block; }}
-        .card {{ background: var(--surface); border-radius: var(--radius); padding: 16px; border: 1px solid var(--border); box-shadow: 0 1px 4px rgba(0,0,0,0.06); animation: slideIn 0.25s ease; transition: box-shadow 0.2s; }}
-        .card:active {{ box-shadow: 0 4px 12px rgba(0,0,0,0.1); }}
+        .card {{ background: var(--surface); border-radius: var(--radius); padding: 16px; border: 1px solid var(--border); box-shadow: 0 1px 4px rgba(0,0,0,0.06); animation: slideIn 0.25s ease; }}
         @keyframes slideIn {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: translateY(0); }} }}
-        .card-top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
-        .badge {{ font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 20px; }}
-        .card-date {{ font-size: 11px; color: var(--muted); }}
-        .card-title {{ font-family: 'Syne', sans-serif; font-size: 16px; font-weight: 700; line-height: 1.35; margin-bottom: 6px; }}
+        .card-top {{ display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; gap: 8px; }}
+        .badge {{ font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 20px; white-space: nowrap; }}
+        .card-date {{ font-size: 11px; color: var(--muted); white-space: nowrap; }}
+        .card-title {{ font-family: 'Poppins', sans-serif; font-size: 16px; font-weight: 700; line-height: 1.35; margin-bottom: 6px; }}
         .card-body {{ font-size: 14px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; }}
-        .card-image {{ width: 100%; border-radius: 10px; margin-bottom: 10px; object-fit: cover; max-height: 200px; }}
+        /* image strip on card */
+        .image-strip {{ display: flex; gap: 6px; margin-bottom: 10px; }}
+        .strip-img {{ width: 72px; height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); flex-shrink: 0; }}
+        .strip-file {{ width: 72px; height: 72px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: var(--forest2); flex-shrink: 0; }}
+        .strip-more {{ width: 72px; height: 72px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: var(--muted); flex-shrink: 0; }}
         .card-footer {{ border-top: 1px solid var(--border); padding-top: 10px; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; }}
+        .card-meta {{ display: flex; flex-direction: column; gap: 2px; }}
         .card-requester {{ font-size: 13px; font-weight: 500; color: var(--forest2); }}
+        .card-assignee {{ font-size: 12px; color: var(--muted); }}
+        .priority-p0 {{ color: #DC2626; background: #FEE2E2; }}
+        .priority-p1 {{ color: #D97706; background: #FEF3C7; }}
+        .priority-p2 {{ color: #2563EB; background: #DBEAFE; }}
+        .card-deadline {{ font-size: 11px; color: var(--muted); margin-top: 6px; }}
         .btn-advance {{ font-size: 12px; font-weight: 600; color: var(--forest); background: none; border: 1.5px solid var(--forest); border-radius: 20px; padding: 5px 12px; cursor: pointer; }}
+        .btn-trash {{ background: none; border: none; font-size: 16px; cursor: pointer; padding: 2px 4px; opacity: 0.5; }}
         .done-label {{ font-size: 12px; color: #10B981; font-weight: 600; }}
-        .empty {{ text-align: center; color: var(--muted); font-size: 15px; padding: 40px 0; }}
+        .empty {{ text-align: center; color: var(--muted); font-size: 15px; padding: 60px 0; }}
         .fab {{ position: fixed; bottom: 28px; right: 24px; width: 58px; height: 58px; border-radius: 50%; background: var(--forest); color: white; font-size: 28px; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(27,67,50,0.4); z-index: 50; }}
-        .overlay {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 100; align-items: flex-end; justify-content: center; }}
-        .overlay.open {{ display: flex; }}
-        .sheet {{ background: var(--surface); width: 100%; max-width: 480px; border-radius: 24px 24px 0 0; padding: 24px 20px 40px; animation: sheetUp 0.3s cubic-bezier(0.34,1.56,0.64,1); }}
-        @keyframes sheetUp {{ from {{ transform: translateY(100%); }} to {{ transform: translateY(0); }} }}
-        .sheet-handle {{ width: 40px; height: 4px; background: var(--border); border-radius: 2px; margin: 0 auto 20px; }}
-        .sheet h2 {{ font-family: 'Syne', sans-serif; font-size: 20px; font-weight: 800; margin-bottom: 20px; }}
-        .field {{ margin-bottom: 16px; }}
-        label {{ display: block; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; }}
-        select, input[type="text"], input[type="password"], textarea {{ width: 100%; padding: 13px 14px; border: 1.5px solid var(--border); border-radius: 12px; font-family: 'DM Sans', sans-serif; font-size: 15px; color: var(--ink); background: var(--bg); outline: none; transition: border-color 0.2s; -webkit-appearance: none; }}
-        select:focus, input:focus, textarea:focus {{ border-color: var(--forest2); }}
-        textarea {{ resize: none; height: 90px; }}
-        .file-label {{ display: flex; align-items: center; gap: 10px; padding: 13px 14px; border: 1.5px dashed var(--border); border-radius: 12px; background: var(--bg); cursor: pointer; font-size: 14px; color: var(--muted); }}
+        .type-toggle {{ display: flex; gap: 8px; }}
+        .type-btn {{ flex: 1; padding: 12px; border: 1.5px solid var(--border); border-radius: 12px; background: var(--bg); font-family: 'Poppins', sans-serif; font-size: 14px; font-weight: 600; color: var(--muted); cursor: pointer; text-align: center; }}
+        .type-btn.selected-feature {{ border-color: #7C3AED; background: #EDE9FE; color: #7C3AED; }}
+        .type-btn.selected-bug {{ border-color: #DC2626; background: #FEE2E2; color: #DC2626; }}
+        .type-btn.selected-p0 {{ border-color: #DC2626; background: #FEE2E2; color: #DC2626; }}
+        .type-btn.selected-p1 {{ border-color: #D97706; background: #FEF3C7; color: #D97706; }}
+        .type-btn.selected-p2 {{ border-color: #2563EB; background: #DBEAFE; color: #2563EB; }}
+        input[type="date"] {{ width: 100%; padding: 13px 14px; border: 1.5px solid var(--border); border-radius: 12px; font-family: 'Poppins', sans-serif; font-size: 15px; color: var(--ink); background: var(--bg); outline: none; -webkit-appearance: none; box-sizing: border-box; }}
+        /* file upload */
+        .file-upload-area {{ border: 1.5px dashed var(--border); border-radius: 12px; background: var(--bg); padding: 16px; cursor: pointer; text-align: center; }}
+        .file-upload-area.has-files {{ border-color: var(--forest2); }}
+        .file-upload-area p {{ font-size: 14px; color: var(--muted); margin-bottom: 4px; }}
+        .file-upload-area span {{ font-size: 12px; color: var(--muted); }}
         input[type="file"] {{ display: none; }}
-        .file-label.has-file {{ border-color: var(--forest2); color: var(--forest2); }}
-        .btn-submit {{ width: 100%; padding: 16px; background: var(--forest); color: white; font-family: 'Syne', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; margin-top: 4px; }}
-        .pin-error {{ color: #EF4444; font-size: 13px; margin-bottom: 12px; font-weight: 500; }}
+        .file-preview {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }}
+        .file-thumb {{ position: relative; width: 64px; height: 64px; }}
+        .file-thumb img {{ width: 64px; height: 64px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); }}
+        .file-thumb-generic {{ width: 64px; height: 64px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: var(--forest2); }}
+        .file-thumb-remove {{ position: absolute; top: -6px; right: -6px; background: var(--red); color: white; border: none; border-radius: 50%; width: 18px; height: 18px; font-size: 10px; cursor: pointer; display: flex; align-items: center; justify-content: center; }}
     </style>
 </head>
 <body>
     <header>
         <div class="header-inner">
-            <h1>Request Board</h1>
+            <div>
+                <h1>Request Board</h1>
+                <p>{total} request{"s" if total != 1 else ""} total</p>
+            </div>
         </div>
-        <div class="header-inner" style="margin-top:4px;">
-            <p>{len(rows)} request{"s" if len(rows) != 1 else ""} total</p>
-        </div>
+        {filter_bar}
     </header>
+
     <div class="board">{cards_html}</div>
     <button class="fab" onclick="openModal('submit-overlay')">+</button>
 
@@ -243,11 +411,18 @@ def render_board(rows, error=None):
         <div class="sheet">
             <div class="sheet-handle"></div>
             <h2>New Request</h2>
-            <form method="POST" action="/submit" enctype="multipart/form-data">
+            <form method="POST" action="/submit" enctype="multipart/form-data" id="submit-form">
                 <div class="field">
                     <label>Who are you?</label>
                     <select name="requester" required>
                         <option value="" disabled selected>Select your name</option>
+                        {member_options}
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Assign To</label>
+                    <select name="assignee" required>
+                        <option value="" disabled selected>Select assignee</option>
                         {member_options}
                     </select>
                 </div>
@@ -260,16 +435,41 @@ def render_board(rows, error=None):
                     <textarea name="body" placeholder="More details..."></textarea>
                 </div>
                 <div class="field">
-                    <label>Attach Image (optional)</label>
-                    <label class="file-label" id="file-label" for="image-input">📎 Tap to attach a screenshot</label>
-                    <input type="file" id="image-input" name="image" accept="image/*">
+                    <label>Type</label>
+                    <div class="type-toggle">
+                        <button type="button" class="type-btn selected-feature" id="btn-feature" onclick="selectType('Feature')">✨ Feature</button>
+                        <button type="button" class="type-btn" id="btn-bug" onclick="selectType('Bug')">🐛 Bug</button>
+                    </div>
+                    <input type="hidden" name="type" id="type-input" value="Feature">
+                </div>
+                <div class="field">
+                    <label>Priority</label>
+                    <div class="type-toggle">
+                        <button type="button" class="type-btn priority-btn" id="btn-p0" onclick="selectPriority('P0')">🔴 P0</button>
+                        <button type="button" class="type-btn priority-btn selected-p1" id="btn-p1" onclick="selectPriority('P1')">🟠 P1</button>
+                        <button type="button" class="type-btn priority-btn" id="btn-p2" onclick="selectPriority('P2')">🔵 P2</button>
+                    </div>
+                    <input type="hidden" name="priority" id="priority-input" value="P1">
+                </div>
+                <div class="field">
+                    <label>Deadline</label>
+                    <input type="date" name="deadline" required>
+                </div>
+                <div class="field">
+                    <label>Attachments (optional)</label>
+                    <div class="file-upload-area" id="upload-area" onclick="document.getElementById('image-input').click()">
+                        <p>📎 Tap to attach files</p>
+                        <span>Images, PDFs, videos, docs — anything</span>
+                        <div class="file-preview" id="file-preview"></div>
+                    </div>
+                    <input type="file" id="image-input" name="images" accept="*/*" multiple>
                 </div>
                 <button type="submit" class="btn-submit">Submit Request →</button>
             </form>
         </div>
     </div>
 
-    <!-- PIN Modal -->
+    <!-- Advance PIN Modal -->
     <div class="overlay" id="pin-overlay" onclick="closeOnBg(event,'pin-overlay')">
         <div class="sheet">
             <div class="sheet-handle"></div>
@@ -277,6 +477,8 @@ def render_board(rows, error=None):
             {error_html}
             <form method="POST" action="/advance">
                 <input type="hidden" name="request_id" id="pin-request-id">
+                <input type="hidden" name="status_filter" value="{status_filter}">
+                <input type="hidden" name="type_filter" value="{type_filter}">
                 <div class="field">
                     <label>Enter your PIN</label>
                     <input type="password" name="pin" placeholder="••••" maxlength="4" required>
@@ -286,22 +488,103 @@ def render_board(rows, error=None):
         </div>
     </div>
 
+    <!-- Delete PIN Modal -->
+    <div class="overlay" id="delete-overlay" onclick="closeOnBg(event,'delete-overlay')">
+        <div class="sheet">
+            <div class="sheet-handle"></div>
+            <h2>Delete Request</h2>
+            <p>This cannot be undone. Enter your PIN to confirm.</p>
+            {del_error_html}
+            <form method="POST" action="/delete">
+                <input type="hidden" name="request_id" id="delete-request-id" value="0">
+                <input type="hidden" name="status_filter" value="{status_filter}">
+                <input type="hidden" name="type_filter" value="{type_filter}">
+                <div class="field">
+                    <label>Enter your PIN</label>
+                    <input type="password" name="pin" placeholder="••••" maxlength="4" required>
+                </div>
+                <button type="submit" class="btn-delete-confirm">Delete →</button>
+            </form>
+        </div>
+    </div>
+
     <script>
         function openModal(id) {{ document.getElementById(id).classList.add('open'); }}
         function closeOnBg(e, id) {{ if (e.target === document.getElementById(id)) document.getElementById(id).classList.remove('open'); }}
-        function showPinModal(requestId, nextStatus) {{
+        function showPinModal(requestId, nextStatus, sf, tf) {{
             document.getElementById('pin-request-id').value = requestId;
             document.getElementById('pin-title').textContent = 'Move to ' + nextStatus;
             openModal('pin-overlay');
         }}
-        document.getElementById('image-input').addEventListener('change', function() {{
-            const label = document.getElementById('file-label');
-            if (this.files.length > 0) {{
-                label.textContent = '✅ ' + this.files[0].name;
-                label.classList.add('has-file');
-            }}
+        function showDeleteModal(requestId) {{
+            document.getElementById('delete-request-id').value = requestId;
+            openModal('delete-overlay');
+        }}
+        document.getElementById('delete-overlay').querySelector('form').addEventListener('submit', function(e) {{
+            const rid = document.getElementById('delete-request-id').value;
+            if (!rid || rid === '0') {{ e.preventDefault(); alert('Something went wrong. Please try again.'); }}
         }});
+        function selectType(type) {{
+            document.getElementById('type-input').value = type;
+            document.getElementById('btn-feature').className = 'type-btn' + (type === 'Feature' ? ' selected-feature' : '');
+            document.getElementById('btn-bug').className = 'type-btn' + (type === 'Bug' ? ' selected-bug' : '');
+        }}
+
+        function selectPriority(p) {{
+            document.getElementById('priority-input').value = p;
+            ['p0','p1','p2'].forEach(x => {{
+                document.getElementById('btn-' + x).className = 'type-btn priority-btn' + (p.toLowerCase() === x ? ' selected-' + x : '');
+            }});
+        }}
+        document.querySelector('select[name="requester"]').addEventListener('change', function() {{
+            const selected = this.value;
+            const assigneeSelect = document.querySelector('select[name="assignee"]');
+            const current = assigneeSelect.value;
+            Array.from(assigneeSelect.options).forEach(opt => {{
+                if (opt.value === '') return; // keep placeholder
+                opt.hidden = opt.value === selected;
+            }});
+            // Reset if currently selected assignee is same as requester
+            if (current === selected) assigneeSelect.value = '';
+        }});
+
+        // Multi-image preview
+        let selectedFiles = new DataTransfer();
+        document.getElementById('image-input').addEventListener('change', function() {{
+            Array.from(this.files).forEach(f => selectedFiles.items.add(f));
+            this.files = selectedFiles.files;
+            renderPreviews();
+        }});
+        function renderPreviews() {{
+            const preview = document.getElementById('file-preview');
+            const area    = document.getElementById('upload-area');
+            preview.innerHTML = '';
+            Array.from(selectedFiles.files).forEach((file, i) => {{
+                const thumb = document.createElement('div');
+                thumb.className = 'file-thumb';
+                if (file.type.startsWith('image/')) {{
+                    const reader = new FileReader();
+                    reader.onload = e => {{
+                        thumb.innerHTML = `<img src="${{e.target.result}}"><button type="button" class="file-thumb-remove" onclick="removeFile(${{i}})">✕</button>`;
+                    }};
+                    reader.readAsDataURL(file);
+                }} else {{
+                    const ext = file.name.split('.').pop().toUpperCase().slice(0,4);
+                    thumb.innerHTML = `<div class="file-thumb-generic">${{ext}}</div><button type="button" class="file-thumb-remove" onclick="removeFile(${{i}})">✕</button>`;
+                }}
+                preview.appendChild(thumb);
+            }});
+            area.classList.toggle('has-files', selectedFiles.files.length > 0);
+        }}
+        function removeFile(index) {{
+            const dt = new DataTransfer();
+            Array.from(selectedFiles.files).forEach((f, i) => {{ if (i !== index) dt.items.add(f); }});
+            selectedFiles = dt;
+            document.getElementById('image-input').files = selectedFiles.files;
+            renderPreviews();
+        }}
         {auto_open_pin}
+        {auto_open_del}
     </script>
 </body>
 </html>"""
@@ -310,29 +593,22 @@ def render_board(rows, error=None):
 # DETAIL PAGE
 # ──────────────────────────────────────────
 
-def render_detail(row, error=None):
-    rid, title, body, requester, status, created_at, image_url = row
-    icon, color, bg = STATUS_STYLES.get(status, ("⚪", "#6B7280", "#F3F4F6"))
-    date_str = created_at.strftime("%d %B %Y, %I:%M %p")
-    error_html = f'<p class="pin-error">{error}</p>' if error else ""
-    auto_open_pin = 'openModal("pin-overlay");' if error else ""
+def render_detail(row, error=None, delete_error=None):
+    rid, title, body, requester, status, created_at, images_raw, req_type, assignee, priority, deadline = row
+    images        = parse_images(images_raw)
+    s_icon, s_color, s_bg = STATUS_STYLES.get(status, ("⚪","#6B7280","#F3F4F6"))
+    t_icon, t_color, t_bg = TYPE_STYLES.get(req_type, ("","#6B7280","#F3F4F6"))
+    date_str       = created_at.strftime("%d %B %Y, %I:%M %p")
+    error_html     = f'<p class="pin-error">{error}</p>' if error else ""
+    del_error_html = f'<p class="pin-error">{delete_error}</p>' if delete_error else ""
+    auto_open      = 'openModal("pin-overlay");' if error else ""
+    auto_open_del  = 'openModal("delete-overlay");' if delete_error else ""
 
-    body_section = f"""
-    <div class="detail-section">
-        <p class="detail-label">Description</p>
-        <p class="detail-text">{body}</p>
-    </div>
-    """ if body else ""
-
-    image_section = f"""
-    <div class="detail-section">
-        <p class="detail-label">Attachment</p>
-        <img class="detail-image" src="{image_url}" alt="attachment">
-    </div>
-    """ if image_url else ""
+    body_section   = f'<div class="detail-section"><p class="detail-label">Description</p><p class="detail-text">{body}</p></div>' if body else ""
+    gallery_section = render_image_gallery(images)
 
     if status != "Done":
-        next_s = get_next_status(status)
+        next_s     = get_next_status(status)
         action_btn = f'<button class="btn-action" onclick="openModal(\'pin-overlay\')">Move to {next_s} →</button>'
     else:
         action_btn = '<div class="done-banner">✅ This request is completed</div>'
@@ -348,28 +624,35 @@ def render_detail(row, error=None):
     <style>
         {BASE_STYLES}
         .content {{ max-width: 480px; margin: 0 auto; padding: 24px 16px; }}
-        .detail-badge {{ display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; padding: 5px 14px; border-radius: 20px; margin-bottom: 16px; }}
-        .detail-title {{ font-family: 'Syne', sans-serif; font-size: 24px; font-weight: 800; line-height: 1.25; margin-bottom: 8px; }}
+        .detail-top {{ display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }}
+        .badges {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+        .detail-badge {{ display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; padding: 5px 14px; border-radius: 20px; }}
+        .priority-p0-detail {{ background: #FEE2E2; color: #DC2626; }}
+        .priority-p1-detail {{ background: #FEF3C7; color: #D97706; }}
+        .priority-p2-detail {{ background: #DBEAFE; color: #2563EB; }}
+        .btn-trash-detail {{ background: none; border: 1.5px solid #FEE2E2; border-radius: 10px; padding: 8px 12px; font-size: 16px; cursor: pointer; color: var(--red); }}
+        .detail-title {{ font-family: 'Poppins', sans-serif; font-size: 24px; font-weight: 800; line-height: 1.25; margin-bottom: 8px; }}
         .detail-meta {{ font-size: 13px; color: var(--muted); margin-bottom: 24px; }}
         .detail-meta span {{ color: var(--forest2); font-weight: 600; }}
         .detail-section {{ background: var(--surface); border-radius: var(--radius); padding: 16px; border: 1px solid var(--border); margin-bottom: 12px; }}
         .detail-label {{ font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin-bottom: 8px; }}
-        .detail-text {{ font-size: 15px; line-height: 1.6; color: var(--ink); }}
-        .detail-image {{ width: 100%; border-radius: 10px; object-fit: cover; }}
-        .btn-action {{ width: 100%; padding: 16px; background: var(--forest); color: white; font-family: 'Syne', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; margin-top: 12px; }}
+        .detail-text {{ font-size: 15px; line-height: 1.6; }}
+        /* gallery */
+        .gallery {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
+        .gallery-img {{ width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px; cursor: pointer; border: 1px solid var(--border); }}
+        .gallery img:first-child:last-child {{ grid-column: 1 / -1; aspect-ratio: 16/9; }}
+        .gallery-file {{ display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 16px 8px; text-decoration: none; color: var(--ink); }}
+        .gallery-file-ext {{ font-size: 16px; font-weight: 800; color: var(--forest2); }}
+        .gallery-file-name {{ font-size: 10px; color: var(--muted); text-align: center; word-break: break-all; }}
+        /* lightbox */
+        .lightbox {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 200; align-items: center; justify-content: center; padding: 20px; }}
+        .lightbox.open {{ display: flex; }}
+        .lightbox img {{ max-width: 100%; max-height: 100%; border-radius: 10px; object-fit: contain; }}
+        .lightbox-close {{ position: absolute; top: 16px; right: 20px; color: white; font-size: 28px; cursor: pointer; background: none; border: none; }}
+        .btn-action {{ width: 100%; padding: 16px; background: var(--forest); color: white; font-family: 'Poppins', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; margin-top: 12px; }}
         .done-banner {{ background: #D1FAE5; color: #065F46; font-weight: 600; font-size: 14px; padding: 14px; border-radius: 14px; text-align: center; margin-top: 12px; }}
-        .overlay {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 100; align-items: flex-end; justify-content: center; }}
-        .overlay.open {{ display: flex; }}
-        .sheet {{ background: var(--surface); width: 100%; max-width: 480px; border-radius: 24px 24px 0 0; padding: 24px 20px 40px; animation: sheetUp 0.3s cubic-bezier(0.34,1.56,0.64,1); }}
-        @keyframes sheetUp {{ from {{ transform: translateY(100%); }} to {{ transform: translateY(0); }} }}
-        .sheet-handle {{ width: 40px; height: 4px; background: var(--border); border-radius: 2px; margin: 0 auto 20px; }}
-        .sheet h2 {{ font-family: 'Syne', sans-serif; font-size: 20px; font-weight: 800; margin-bottom: 20px; }}
-        .field {{ margin-bottom: 16px; }}
-        label {{ display: block; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; }}
-        input[type="password"] {{ width: 100%; padding: 13px 14px; border: 1.5px solid var(--border); border-radius: 12px; font-family: 'DM Sans', sans-serif; font-size: 15px; color: var(--ink); background: var(--bg); outline: none; -webkit-appearance: none; }}
+        input[type="password"] {{ width: 100%; padding: 13px 14px; border: 1.5px solid var(--border); border-radius: 12px; font-family: 'Poppins', sans-serif; font-size: 15px; color: var(--ink); background: var(--bg); outline: none; -webkit-appearance: none; }}
         input[type="password"]:focus {{ border-color: var(--forest2); }}
-        .btn-submit {{ width: 100%; padding: 16px; background: var(--forest); color: white; font-family: 'Syne', sans-serif; font-size: 16px; font-weight: 700; border: none; border-radius: 14px; cursor: pointer; }}
-        .pin-error {{ color: #EF4444; font-size: 13px; margin-bottom: 12px; font-weight: 500; }}
     </style>
 </head>
 <body>
@@ -381,16 +664,31 @@ def render_detail(row, error=None):
     </header>
 
     <div class="content">
-        <span class="detail-badge" style="color:{color};background:{bg};">{icon} {status}</span>
+        <div class="detail-top">
+            <div class="badges">
+                <span class="detail-badge" style="color:{s_color};background:{s_bg};">{s_icon} {status}</span>
+                <span class="detail-badge" style="color:{t_color};background:{t_bg};">{t_icon} {req_type}</span>
+            </div>
+            <button class="btn-trash-detail" onclick="openModal('delete-overlay')">🗑</button>
+        </div>
         <h2 class="detail-title">{title}</h2>
-        <p class="detail-meta">Requested by <span>{requester}</span> · {date_str}</p>
-
+        <p class="detail-meta">Requested by <span>{requester}</span> · Assigned to <span>{assignee if assignee else "Unassigned"}</span> · {date_str}</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;">
+            <span class="detail-badge priority-{priority.lower() if priority else 'p1'}-detail">{"🔴" if priority=="P0" else "🟠" if priority=="P1" else "🔵"} {priority or "Medium"} Priority</span>
+            {"" if not deadline else f'<span class="detail-badge" style="background:#F0FDF4;color:#166534;">📅 Due {deadline.strftime("%-d %b %Y")}</span>'}
+        </div>
         {body_section}
-        {image_section}
+        {gallery_section}
         {action_btn}
     </div>
 
-    <!-- PIN Modal -->
+    <!-- Lightbox -->
+    <div class="lightbox" id="lightbox" onclick="closeLightbox()">
+        <button class="lightbox-close" onclick="closeLightbox()">✕</button>
+        <img id="lightbox-img" src="" alt="">
+    </div>
+
+    <!-- Advance PIN Modal -->
     <div class="overlay" id="pin-overlay" onclick="closeOnBg(event,'pin-overlay')">
         <div class="sheet">
             <div class="sheet-handle"></div>
@@ -408,10 +706,35 @@ def render_detail(row, error=None):
         </div>
     </div>
 
+    <!-- Delete PIN Modal -->
+    <div class="overlay" id="delete-overlay" onclick="closeOnBg(event,'delete-overlay')">
+        <div class="sheet">
+            <div class="sheet-handle"></div>
+            <h2>Delete Request</h2>
+            <p>This cannot be undone. Enter your PIN to confirm.</p>
+            {del_error_html}
+            <form method="POST" action="/delete">
+                <input type="hidden" name="request_id" value="{rid}">
+                <input type="hidden" name="from_detail" value="1">
+                <div class="field">
+                    <label>Enter your PIN</label>
+                    <input type="password" name="pin" placeholder="••••" maxlength="4" required>
+                </div>
+                <button type="submit" class="btn-delete-confirm">Delete →</button>
+            </form>
+        </div>
+    </div>
+
     <script>
         function openModal(id) {{ document.getElementById(id).classList.add('open'); }}
         function closeOnBg(e, id) {{ if (e.target === document.getElementById(id)) document.getElementById(id).classList.remove('open'); }}
-        {auto_open_pin}
+        function openLightbox(url) {{
+            document.getElementById('lightbox-img').src = url;
+            document.getElementById('lightbox').classList.add('open');
+        }}
+        function closeLightbox() {{ document.getElementById('lightbox').classList.remove('open'); }}
+        {auto_open}
+        {auto_open_del}
     </script>
 </body>
 </html>"""
@@ -429,9 +752,11 @@ def startup():
 # ──────────────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse)
-def index():
-    rows = get_all_requests()
-    return render_board(rows)
+def index(request: Request):
+    status_filter = request.query_params.get("status", "All")
+    type_filter   = request.query_params.get("type", "All")
+    rows = get_all_requests(status_filter, type_filter)
+    return render_board(rows, status_filter, type_filter)
 
 @app.get("/request/{request_id}", response_class=HTMLResponse)
 def detail(request_id: int):
@@ -442,33 +767,56 @@ def detail(request_id: int):
 
 @app.post("/submit")
 async def submit_request(
-    title:     str        = Form(...),
-    body:      str        = Form(""),
-    requester: str        = Form(...),
-    image:     UploadFile = File(None),
+    title:     str             = Form(...),
+    body:      str             = Form(""),
+    requester: str             = Form(...),
+    type:      str             = Form("Feature"),
+    assignee:  str             = Form(""),
+    priority:  str             = Form("P1"),
+    deadline:  str             = Form(""),
+    images:    List[UploadFile] = File([]),
 ):
-    image_url = None
-    if image and image.filename:
-        contents = await image.read()
-        result = cloudinary.uploader.upload(contents, folder="request_board")
-        image_url = result.get("secure_url")
-    save_request(title.strip(), body.strip(), requester, image_url)
+    image_urls = []
+    for image in images:
+        if image and image.filename:
+            contents  = await image.read()
+            result    = cloudinary.uploader.upload(contents, folder="request_board", resource_type="auto")
+            image_urls.append(result.get("secure_url"))
+    save_request(title.strip(), body.strip(), requester, type, image_urls, assignee, priority, deadline or None)
     return RedirectResponse("/", status_code=303)
 
 @app.post("/advance")
 def advance_request(
-    request_id:  int = Form(...),
-    pin:         str = Form(...),
-    from_detail: int = Form(0),
+    request_id:    int = Form(...),
+    pin:           str = Form(...),
+    from_detail:   int = Form(0),
+    status_filter: str = Form("All"),
+    type_filter:   str = Form("All"),
 ):
     if pin != ADMIN_PIN:
         if from_detail:
             row = get_request_by_id(request_id)
             return HTMLResponse(render_detail(row, error="Wrong PIN. Try again."))
-        else:
-            rows = get_all_requests()
-            return HTMLResponse(render_board(rows, error="Wrong PIN. Try again."))
+        rows = get_all_requests(status_filter, type_filter)
+        return HTMLResponse(render_board(rows, status_filter, type_filter, error="Wrong PIN. Try again."))
     advance_status(request_id)
     if from_detail:
         return RedirectResponse(f"/request/{request_id}", status_code=303)
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse(f"/?status={status_filter}&type={type_filter}", status_code=303)
+
+@app.post("/delete")
+def delete_request_route(
+    request_id:    int = Form(...),
+    pin:           str = Form(...),
+    from_detail:   int = Form(0),
+    status_filter: str = Form("All"),
+    type_filter:   str = Form("All"),
+):
+    if pin != ADMIN_PIN:
+        if from_detail:
+            row = get_request_by_id(request_id)
+            return HTMLResponse(render_detail(row, delete_error="Wrong PIN. Try again."))
+        rows = get_all_requests(status_filter, type_filter)
+        return HTMLResponse(render_board(rows, status_filter, type_filter, delete_error="Wrong PIN. Try again."))
+    delete_request(request_id)
+    return RedirectResponse(f"/?status={status_filter}&type={type_filter}", status_code=303)
